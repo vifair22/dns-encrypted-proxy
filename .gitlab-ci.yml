@@ -126,6 +126,33 @@ deb:
   rules:
     - if: '$CI_COMMIT_TAG == null'
 
+# arm64 (the router's arm64 image, its DESIGN.md 11.48): the same build,
+# tests and install check in an arm64 container, emulated where the runner
+# is x86-64 (its host's binfmt).
+.deb_arm64:
+  image:
+    name: debian:trixie
+    docker:
+      platform: linux/arm64
+
+deb_arm64:
+  extends: [.deb_build, .deb_arm64]
+  artifacts:
+    paths:
+      - build/deb/*.deb
+    expire_in: 1 month
+  rules:
+    - if: '$CI_COMMIT_TAG == null'
+
+deb_release_arm64:
+  extends: [.deb_build, .deb_arm64]
+  artifacts:
+    paths:
+      - build/deb/*.deb
+    expire_in: never
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+
 # Release tags: the artifact the router consumes. It never expires, so any
 # released version stays fetchable by tag.
 deb_release:
