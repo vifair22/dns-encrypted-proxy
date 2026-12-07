@@ -7,7 +7,7 @@
 # dependencies come from dpkg-shlibdeps against the binary itself, so they
 # match whatever libcurl/libssl it was linked against on this release.
 #
-# Usage: build_deb.sh BINARY VERSION OUTDIR
+# Usage: [DEB_HOST_ARCH=arm64] build_deb.sh BINARY VERSION OUTDIR
 #   -> OUTDIR/dns-encrypted-proxy_<VERSION>_<arch>.deb
 set -euo pipefail
 
@@ -17,7 +17,9 @@ outdir="${3:?usage: $0 BINARY VERSION OUTDIR}"
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pkg=dns-encrypted-proxy
-arch="$(dpkg --print-architecture)"
+# DEB_HOST_ARCH names a cross build's architecture (arm64 built on amd64);
+# dpkg-shlibdeps reads it too, to find that architecture's libraries
+arch="${DEB_HOST_ARCH:-$(dpkg --print-architecture)}"
 
 if [[ ! "$version" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]]; then
     echo "build_deb: '$version' is not a valid Debian version" >&2
