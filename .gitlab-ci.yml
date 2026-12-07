@@ -162,7 +162,7 @@ deb:
     - aarch64-linux-gnu-strip -o build/deb-stage/dns-encrypted-proxy build/bin/dns-encrypted-proxy
     - qemu-aarch64-static build/deb-stage/dns-encrypted-proxy --version
     - . ./deb.env && DEB_HOST_ARCH=arm64 bash tools/build_deb.sh build/deb-stage/dns-encrypted-proxy "$DEB_VERSION" build/deb
-    - dpkg-deb -I build/deb/*_arm64.deb | grep -q "Architecture: arm64"
+    - 'dpkg-deb -I build/deb/*_arm64.deb | grep -q "Architecture: arm64"'
 
 deb_arm64:
   extends: .deb_arm64
