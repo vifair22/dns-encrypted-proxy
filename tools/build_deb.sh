@@ -17,7 +17,7 @@ outdir="${3:?usage: $0 BINARY VERSION OUTDIR}"
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pkg=dns-encrypted-proxy
-# DEB_HOST_ARCH names a cross build's architecture (arm64 built on amd64);
+# DEB_HOST_ARCH names the package architecture for a cross build;
 # dpkg-shlibdeps reads it too, to find that architecture's libraries
 arch="${DEB_HOST_ARCH:-$(dpkg --print-architecture)}"
 
