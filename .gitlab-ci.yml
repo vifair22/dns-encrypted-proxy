@@ -115,6 +115,7 @@ coverage:
     - systemd-analyze verify /usr/lib/systemd/system/dns-encrypted-proxy.service
     - test "$(systemctl is-enabled dns-encrypted-proxy.service || true)" = "disabled"
     - dpkg-query -W -f='${Conffiles}\n' dns-encrypted-proxy | grep -q /etc/dns-encrypted-proxy/dns-encrypted-proxy.conf
+    - 'dpkg-deb -I build/deb/*.deb | grep -q "Architecture: $(dpkg --print-architecture)"'
 
 # Every non-tag pipeline: a dev build (<semver>~dev<iid>.g<sha>) for review.
 deb:
@@ -126,43 +127,14 @@ deb:
   rules:
     - if: '$CI_COMMIT_TAG == null'
 
-# arm64 (the router's arm64 image, its DESIGN.md 11.48): cross-built on
-# amd64 against Debian's arm64 libraries, since the runners cannot run arm64
-# containers. The suite runs in the amd64 jobs on the same source; here the
-# binary is smoke-run under qemu-user and packaged for arm64.
+# arm64 (the router's arm64 image, its DESIGN.md 11.48): the same job as
+# deb, on the native arm64 runner, so the arm64 package is built, tested and
+# install-verified on arm64 trixie exactly as the amd64 one is. That runner
+# holds no secrets; nothing here needs any.
 .deb_arm64:
-  stage: build
-  image: debian:trixie
+  extends: .deb_build
   tags:
-    - docker
-  needs:
-    - test
-  variables:
-    DEBIAN_FRONTEND: noninteractive
-  before_script:
-    - dpkg --add-architecture arm64
-    - apt-get update
-    - apt-get install -y --no-install-recommends build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu pkgconf libcurl4-openssl-dev:arm64 libssl-dev:arm64 libc6:arm64 python3 git ca-certificates dpkg-dev qemu-user-static
-    - bash tools/fetch_c_log.sh /tmp/c-log
-  script:
-    - |
-      SEMVER="$(tr -d '[:space:]' < release_version)"
-      if [ -n "${CI_COMMIT_TAG:-}" ]; then
-        if [ "$CI_COMMIT_TAG" != "v$SEMVER" ]; then
-          echo "tag $CI_COMMIT_TAG does not match release_version $SEMVER" >&2
-          exit 1
-        fi
-        DEB_VERSION="$SEMVER"
-      else
-        DEB_VERSION="${SEMVER}~dev${CI_PIPELINE_IID}.g${CI_COMMIT_SHORT_SHA}"
-      fi
-      echo "DEB_VERSION=$DEB_VERSION" > deb.env
-    - make -j"$(nproc)" proxy BUILD=release DOQ=0 C_LOG_PATH=/tmp/c-log CC=aarch64-linux-gnu-gcc PKG_CONFIG=aarch64-linux-gnu-pkg-config
-    - mkdir -p build/deb-stage
-    - aarch64-linux-gnu-strip -o build/deb-stage/dns-encrypted-proxy build/bin/dns-encrypted-proxy
-    - qemu-aarch64-static build/deb-stage/dns-encrypted-proxy --version
-    - . ./deb.env && DEB_HOST_ARCH=arm64 bash tools/build_deb.sh build/deb-stage/dns-encrypted-proxy "$DEB_VERSION" build/deb
-    - 'dpkg-deb -I build/deb/*_arm64.deb | grep -q "Architecture: arm64"'
+    - arm64
 
 deb_arm64:
   extends: .deb_arm64
