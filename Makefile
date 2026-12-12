@@ -59,6 +59,9 @@ C_LOG_HEADER := $(C_LOG_PATH)/log.h
 # --------------------------------------------------------------------------
 # Version identity: SEMVER_YYYYMMDD.HHMM.TYPE, stamped when version.h is
 # regenerated (release_version or the flag set changed, or it is missing).
+# The stamp is SOURCE_DATE_EPOCH when it is set, so a reproducible build
+# (reproducible-builds.org/specs/source-date-epoch) gets the same binary
+# every time; otherwise it is the time of the build.
 # --------------------------------------------------------------------------
 VERSION_SEMVER := $(strip $(shell cat release_version 2>/dev/null))
 ifeq ($(VERSION_SEMVER),)
@@ -218,7 +221,7 @@ $(FLAGS_FILE): FORCE | check-c-log
 
 $(GEN_DIR)/version.h: src/version.h.in release_version $(FLAGS_FILE)
 	@mkdir -p $(@D)
-	@ts=$$(date -u +%Y%m%d.%H%M); \
+	@ts=$$(date -u -d @$${SOURCE_DATE_EPOCH:-$$(date +%s)} +%Y%m%d.%H%M); \
 	sed -e 's/@PROXY_VERSION_SEMVER@/$(VERSION_SEMVER)/' \
 	    -e "s/@PROXY_VERSION_TIMESTAMP@/$$ts/" \
 	    -e 's/@PROXY_VERSION_BUILD_TYPE@/$(BUILD)/' \
