@@ -39,6 +39,7 @@
 #undef SSL_set_tlsext_host_name
 #endif
 
+#include "bounded_lookup.h"
 #include "upstream.h"
 #include "dns_message.h"
 #include "logger.h"
@@ -173,15 +174,21 @@ static void *dot_wrap_malloc(size_t size) {
     return malloc(size);
 }
 
-static int dot_test_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+static int dot_test_bounded_getaddrinfo(
+    const char *node,
+    const char *service,
+    const struct addrinfo *hints,
+    int timeout_ms,
+    struct addrinfo **res) {
     (void)node;
     (void)service;
     (void)hints;
+    (void)timeout_ms;
     if (g_getaddrinfo_rc != 0) {
-        return g_getaddrinfo_rc;
+        return BOUNDED_LOOKUP_FAILED;
     }
     *res = &g_ai;
-    return 0;
+    return BOUNDED_LOOKUP_OK;
 }
 
 static void dot_test_freeaddrinfo(struct addrinfo *res) {
@@ -394,7 +401,7 @@ void logger_logf(const char *func, const char *level, const char *fmt, ...) {
     (void)fmt;
 }
 
-#define getaddrinfo dot_test_getaddrinfo
+#define bounded_getaddrinfo dot_test_bounded_getaddrinfo
 #define freeaddrinfo dot_test_freeaddrinfo
 #define socket dot_test_socket
 #define fcntl dot_test_fcntl
@@ -465,7 +472,7 @@ void logger_logf(const char *func, const char *level, const char *fmt, ...) {
 #undef fcntl
 #undef socket
 #undef freeaddrinfo
-#undef getaddrinfo
+#undef bounded_getaddrinfo
 
 static void test_connect_with_timeout_edge_paths(void **state) {
     (void)state;

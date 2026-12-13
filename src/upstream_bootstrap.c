@@ -2,6 +2,7 @@
 
 #include "upstream_bootstrap.h"
 
+#include "bounded_lookup.h"
 #include "iterative_resolver.h"
 
 #include <arpa/inet.h>
@@ -457,9 +458,9 @@ int upstream_bootstrap_try_stage3(upstream_server_t *server, int timeout_ms, con
 }
 
 /* The stage1 cache is shared, so its reads and writes are serialized. The
- * lookup itself must not be: getaddrinfo takes no timeout and blocks for
- * seconds whenever the system resolver is slow, and holding the cache lock
- * across it funnelled every worker in the proxy through one stalled call. */
+ * lookup itself must not be: even bounded, it can take the caller's whole
+ * stage1 budget, and holding the cache lock across it funnelled every worker
+ * in the proxy through one stalled call. */
 static void stage1_cache_lock(upstream_client_t *client) {
     if (client != NULL) {
         pthread_mutex_lock(&client->stage1_cache_mutex);
@@ -472,7 +473,7 @@ static void stage1_cache_unlock(upstream_client_t *client) {
     }
 }
 
-upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client_t *client, upstream_server_t *server) {
+upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client_t *client, upstream_server_t *server, int timeout_ms) {
     if (server == NULL) {
         return UPSTREAM_STAGE1_CACHE_MISS;
     }
@@ -504,11 +505,20 @@ upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client
     struct addrinfo *res = NULL;
     int gai;
     if (test_force_getaddrinfo_fail()) {
-        gai = EAI_FAIL;
+        gai = BOUNDED_LOOKUP_FAILED;
     } else {
-        gai = getaddrinfo(server->host, NULL, &hints, &res);
+        gai = bounded_getaddrinfo(server->host, NULL, &hints, timeout_ms, &res);
     }
-    if (gai != 0 || res == NULL) {
+    if (gai == BOUNDED_LOOKUP_TIMEOUT) {
+        /* No verdict from the system resolver, only silence: keep whatever
+         * address we had rather than forgetting it over a slow lookup. */
+        stage1_cache_lock(client);
+        server->stage.stage1_lookup_in_flight = 0;
+        int have_address = server->stage.has_stage1_cached_v4;
+        stage1_cache_unlock(client);
+        return have_address ? UPSTREAM_STAGE1_CACHE_HIT : UPSTREAM_STAGE1_CACHE_MISS;
+    }
+    if (gai != BOUNDED_LOOKUP_OK || res == NULL) {
         stage1_cache_lock(client);
         server->stage.stage1_lookup_in_flight = 0;
         server->stage.has_stage1_cached_v4 = 0;

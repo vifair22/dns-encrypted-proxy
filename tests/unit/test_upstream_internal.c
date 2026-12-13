@@ -27,6 +27,9 @@ static int g_doh_init_rc = 0;
 static int g_dot_init_rc = 0;
 static int g_doq_init_rc = 0;
 static int g_last_attempt_flags = 0;
+/* Every transport call in order, so a test can see which route each took. */
+static int g_resolve_flags[8];
+static int g_resolve_calls = 0;
 /* Makes the stubbed stage1 attempt advance the fake clock by the timeout it
  * was handed, i.e. an upstream that answers nothing until the slice ends.
  * Honoured by every transport stub so the test reads the same in each build
@@ -86,6 +89,8 @@ static void reset_stubs(void) {
     g_doh_resolve_rc = -1;
     g_consume_budget = 0;
     g_last_attempt_flags = 0;
+    g_resolve_calls = 0;
+    memset(g_resolve_flags, 0, sizeof(g_resolve_flags));
     g_dot_resolve_rc = -1;
     g_doq_resolve_rc = -1;
     g_stage2_rc = -1;
@@ -173,6 +178,10 @@ int upstream_doh_resolve(
     size_t *response_len_out) {
     (void)client;
     g_last_attempt_flags = attempt_flags;
+    if (g_resolve_calls < (int)(sizeof(g_resolve_flags) / sizeof(g_resolve_flags[0]))) {
+        g_resolve_flags[g_resolve_calls] = attempt_flags;
+    }
+    g_resolve_calls++;
     if (g_consume_budget && timeout_ms > 0) {
         g_now_ms += (uint64_t)timeout_ms;
     }
@@ -243,6 +252,10 @@ int upstream_dot_resolve(
     (void)client;
     (void)server;
     g_last_attempt_flags = attempt_flags;
+    if (g_resolve_calls < (int)(sizeof(g_resolve_flags) / sizeof(g_resolve_flags[0]))) {
+        g_resolve_flags[g_resolve_calls] = attempt_flags;
+    }
+    g_resolve_calls++;
     if (g_consume_budget && timeout_ms > 0) {
         g_now_ms += (uint64_t)timeout_ms;
     }
@@ -296,6 +309,10 @@ int upstream_doq_resolve(
     (void)client;
     (void)server;
     g_last_attempt_flags = attempt_flags;
+    if (g_resolve_calls < (int)(sizeof(g_resolve_flags) / sizeof(g_resolve_flags[0]))) {
+        g_resolve_flags[g_resolve_calls] = attempt_flags;
+    }
+    g_resolve_calls++;
     if (g_consume_budget && timeout_ms > 0) {
         g_now_ms += (uint64_t)timeout_ms;
     }
@@ -358,9 +375,10 @@ int upstream_bootstrap_stage1_hydrate(upstream_client_t *client, upstream_server
     return -1;
 }
 
-upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client_t *client, upstream_server_t *server) {
+upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client_t *client, upstream_server_t *server, int timeout_ms) {
     (void)client;
     (void)server;
+    (void)timeout_ms;
     return UPSTREAM_STAGE1_CACHE_MISS;
 }
 
@@ -903,6 +921,105 @@ static void test_upstream_ready_state(void **state) {
  * A reconnect clears what the old path taught us about each server and tells
  * each transport that exists to recycle. Resolved addresses survive.
  */
+/* The router outage: the system resolver forwarded back to this proxy, so
+ * every query spent its stage1 budget on a lookup that could only wait on
+ * itself. Once stage1 has failed and stage2 has an address, later queries go
+ * straight to that address until the suppression expires. */
+static void test_failed_local_route_is_suppressed_until_expiry(void **state) {
+    (void)state;
+    reset_stubs();
+
+    g_doh_resolve_rc = -1;
+    g_dot_resolve_rc = -1;
+    g_doq_resolve_rc = -1;
+    g_doh_failure_class = UPSTREAM_FAILURE_CLASS_TIMEOUT;
+    g_stage2_rc = 0;
+    g_stage2_reason = "ok";
+    g_resp_len = 4;
+    g_now_ms = 1000;
+
+    upstream_config_t cfg = {
+        .timeout_ms = 2500,
+        .pool_size = 1,
+        .max_failures_before_unhealthy = 10,
+        .unhealthy_backoff_ms = 1000,
+        .iterative_bootstrap_enabled = 0,
+    };
+    const char *urls[] = {PRIMARY_TEST_URL};
+    upstream_client_t client;
+    assert_int_equal(upstream_client_init(&client, urls, 1, &cfg), 0);
+    upstream_server_t *server = &client.servers[0];
+    server->stage.has_bootstrap_v4 = 1;
+    server->stage.bootstrap_addr_v4_be = 0x08080808u;
+
+    uint8_t q[] = {0x12, 0x34};
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+
+    /* Stage1 fails, stage2 has an address: the local route is benched. */
+    assert_int_equal(resolve_any_server(&client, q, sizeof(q), &out, &out_len), -1);
+    free(out);
+    out = NULL;
+    assert_true(g_resolve_calls >= 2);
+    assert_int_equal(g_resolve_flags[0], UPSTREAM_ATTEMPT_NONE);
+    assert_int_equal(server->stage.local_route_suppressed_until_ms, g_now_ms + UPSTREAM_LOCAL_ROUTE_SUPPRESS_MS);
+
+    /* While benched, the first and only attempt skips the local route. */
+    g_doh_resolve_rc = 0;
+    g_dot_resolve_rc = 0;
+    g_doq_resolve_rc = 0;
+    g_resolve_calls = 0;
+    g_now_ms += 1000;
+    assert_int_equal(resolve_any_server(&client, q, sizeof(q), &out, &out_len), 0);
+    free(out);
+    out = NULL;
+    assert_int_equal(g_resolve_calls, 1);
+    assert_int_equal(g_resolve_flags[0], UPSTREAM_ATTEMPT_SKIP_LOCAL_ROUTE);
+
+    /* Once it expires, one query probes the system resolver again. */
+    g_resolve_calls = 0;
+    g_now_ms += UPSTREAM_LOCAL_ROUTE_SUPPRESS_MS;
+    assert_int_equal(resolve_any_server(&client, q, sizeof(q), &out, &out_len), 0);
+    free(out);
+    assert_int_equal(g_resolve_calls, 1);
+    assert_int_equal(g_resolve_flags[0], UPSTREAM_ATTEMPT_NONE);
+
+    upstream_client_destroy(&client);
+}
+
+/* Without a bootstrap address there is nothing better to use, so a failing
+ * system resolver stays in play. */
+static void test_local_route_kept_when_stage2_finds_nothing(void **state) {
+    (void)state;
+    reset_stubs();
+
+    g_doh_resolve_rc = -1;
+    g_dot_resolve_rc = -1;
+    g_doq_resolve_rc = -1;
+    g_stage2_rc = -1;
+    g_now_ms = 1000;
+
+    upstream_config_t cfg = {
+        .timeout_ms = 2500,
+        .pool_size = 1,
+        .max_failures_before_unhealthy = 10,
+        .unhealthy_backoff_ms = 1000,
+        .iterative_bootstrap_enabled = 0,
+    };
+    const char *urls[] = {PRIMARY_TEST_URL};
+    upstream_client_t client;
+    assert_int_equal(upstream_client_init(&client, urls, 1, &cfg), 0);
+
+    uint8_t q[] = {0x12, 0x34};
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    assert_int_equal(resolve_any_server(&client, q, sizeof(q), &out, &out_len), -1);
+    free(out);
+    assert_int_equal(client.servers[0].stage.local_route_suppressed_until_ms, 0);
+
+    upstream_client_destroy(&client);
+}
+
 static void test_apply_reconnect_resets_path_penalties(void **state) {
     (void)state;
     /* Two servers of whichever transport this build has, so the reset is
@@ -934,6 +1051,7 @@ static void test_apply_reconnect_resets_path_penalties(void **state) {
         s->health.consecutive_failures = 7;
         s->stage.transport_retry_suppress_until_ms = 99999;
         s->stage.stage2_next_retry_ms = 99999;
+        s->stage.local_route_suppressed_until_ms = 99999;
         s->stage.doh_forced_http_tier = 2;
         s->stage.doh_upgrade_failures = 3;
         s->stage.doh_h3_consecutive_failures = 4;
@@ -962,6 +1080,7 @@ static void test_apply_reconnect_resets_path_penalties(void **state) {
         assert_int_equal(s->health.consecutive_failures, 0);
         assert_int_equal(s->stage.transport_retry_suppress_until_ms, 0);
         assert_int_equal(s->stage.stage2_next_retry_ms, 0);
+        assert_int_equal(s->stage.local_route_suppressed_until_ms, 0);
         assert_int_equal(s->stage.doh_forced_http_tier, 0);
         assert_int_equal(s->stage.doh_upgrade_failures, 0);
         assert_int_equal(s->stage.doh_h3_consecutive_failures, 0);
@@ -1139,6 +1258,8 @@ int main(void) {
         cmocka_unit_test(test_upstream_transport_timeout_uses_stage2_when_stage1_cache_missing),
         cmocka_unit_test(test_stage_budget_reserve_math),
         cmocka_unit_test(test_stage2_survives_a_stage1_that_spends_its_budget),
+        cmocka_unit_test(test_failed_local_route_is_suppressed_until_expiry),
+        cmocka_unit_test(test_local_route_kept_when_stage2_finds_nothing),
         cmocka_unit_test(test_upstream_guard_and_limit_edges),
         cmocka_unit_test(test_record_failure_slow_response_not_health_attributed),
         cmocka_unit_test(test_health_transitions_are_reported),

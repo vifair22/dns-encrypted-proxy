@@ -71,6 +71,13 @@ typedef struct {
 
     uint64_t stage2_next_retry_ms;
 
+    /* Until this time, queries skip the system resolver route and go straight
+     * to the bootstrap address. Set when stage1 failed and stage2 found an
+     * address anyway: the system resolver, not the upstream, is what broke,
+     * and when it forwards back to this proxy every query would otherwise
+     * spend its stage1 budget waiting on itself. */
+    uint64_t local_route_suppressed_until_ms;
+
     uint32_t stage1_cached_addr_v4_be;
     uint64_t stage1_cache_expires_at_ms;
     int has_stage1_cached_v4;

@@ -38,6 +38,9 @@
  * local network path; capping it leaves the rest of the reserve for stage3
  * and for the retry the bootstrap exists to enable. */
 #define UPSTREAM_STAGE2_QUERY_TIMEOUT_MS 400
+/* How long a system resolver that just failed is left alone. When it expires
+ * one query probes it again, at the cost of that query's stage1 budget. */
+#define UPSTREAM_LOCAL_ROUTE_SUPPRESS_MS 60000
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -512,6 +515,7 @@ void upstream_client_apply_reconnect(upstream_client_t *client) {
         server->health.consecutive_failures = 0;
         server->stage.transport_retry_suppress_until_ms = 0;
         server->stage.stage2_next_retry_ms = 0;
+        __atomic_store_n(&server->stage.local_route_suppressed_until_ms, 0, __ATOMIC_RELAXED);
         /* Protocol pins are evidence about the path as much as the server;
          * 0 is re-clamped to the top usable tier on the next resolve. */
         server->stage.doh_forced_http_tier = 0;
@@ -759,8 +763,8 @@ static int stage2_query_timeout_ms(uint64_t deadline_ms, int configured_timeout_
     return remain < UPSTREAM_STAGE2_QUERY_TIMEOUT_MS ? remain : UPSTREAM_STAGE2_QUERY_TIMEOUT_MS;
 }
 
-static upstream_stage1_cache_result_t prepare_stage1_cache(upstream_client_t *client, upstream_server_t *server) {
-    upstream_stage1_cache_result_t stage1_cache = upstream_bootstrap_stage1_prepare(client, server);
+static upstream_stage1_cache_result_t prepare_stage1_cache(upstream_client_t *client, upstream_server_t *server, int timeout_ms) {
+    upstream_stage1_cache_result_t stage1_cache = upstream_bootstrap_stage1_prepare(client, server, timeout_ms);
 
     if (stage1_cache == UPSTREAM_STAGE1_CACHE_HIT) {
         client_counter_inc(&client->stage_metrics.stage1_cache_hits);
@@ -1000,6 +1004,26 @@ static int should_try_stage3_after_stage2_failure(const char *stage2_reason) {
     return reason_class == UPSTREAM_REASON_CLASS_DNS || reason_class == UPSTREAM_REASON_CLASS_NETWORK;
 }
 
+static int local_route_suppressed(const upstream_server_t *server) {
+    uint64_t until = __atomic_load_n(&server->stage.local_route_suppressed_until_ms, __ATOMIC_RELAXED);
+    return until != 0 && now_ms() < until;
+}
+
+static void suppress_local_route(upstream_server_t *server) {
+    uint64_t now = now_ms();
+    uint64_t prev = __atomic_exchange_n(
+        &server->stage.local_route_suppressed_until_ms,
+        now + UPSTREAM_LOCAL_ROUTE_SUPPRESS_MS,
+        __ATOMIC_RELAXED);
+    if (prev <= now) {
+        LOGF_WARN(
+            "System resolver failed for upstream, using bootstrap address: host=%s type=%s for_ms=%d",
+            server->host,
+            upstream_type_name(server->type),
+            UPSTREAM_LOCAL_ROUTE_SUPPRESS_MS);
+    }
+}
+
 static int resolve_server_with_fallback(
     upstream_client_t *client,
     upstream_server_t *server,
@@ -1016,15 +1040,23 @@ static int resolve_server_with_fallback(
      * cannot consume the budget the bootstrap stages need to route around it. */
     int timeout_ms = effective_attempt_timeout_ms(stage1_deadline_ms(deadline_ms), client->config.timeout_ms);
     int stage1_attempted = 0;
+    int skip_local_route = local_route_suppressed(server);
 
-    if (timeout_ms <= 0) {
+    if (skip_local_route) {
+        /* Announced once, when the suppression starts; every query in the
+         * window taking this path is the expected case, not news. */
+        LOGF_DEBUG("Upstream stage1 skipped, system resolver suppressed: host=%s", server->host);
+    } else if (timeout_ms <= 0) {
         LOG_STAGE_EVENT(server, 1, "stage1", "skipped", "budget_exhausted", "insufficient_remaining_budget", 0);
         server->stage.last_failure_class = UPSTREAM_FAILURE_CLASS_TIMEOUT;
         /* Nothing was asked of this server, so the failure carries no
          * evidence about it; the bootstrap ladder below still gets its turn. */
         server->stage.last_failure_slow_response = 1;
     } else {
-        upstream_stage1_cache_result_t stage1_cache = prepare_stage1_cache(client, server);
+        /* The system lookup gets half the stage1 budget; the request that
+         * follows needs the rest, and its own time is measured from here. */
+        upstream_stage1_cache_result_t stage1_cache = prepare_stage1_cache(client, server, timeout_ms / 2);
+        timeout_ms = effective_attempt_timeout_ms(stage1_deadline_ms(deadline_ms), client->config.timeout_ms);
 
         if (unhealthy_probe) {
             LOGF_DEBUG("Upstream connect retry unhealthy: host=%s type=%s", server->host, upstream_type_name(server->type));
@@ -1033,7 +1065,8 @@ static int resolve_server_with_fallback(
         }
 
         stage1_attempted = 1;
-        if (consume_retry_budget(retry_budget, server, "stage1") == 0 &&
+        if (timeout_ms > 0 &&
+            consume_retry_budget(retry_budget, server, "stage1") == 0 &&
             resolve_with_server(client, server, timeout_ms, UPSTREAM_ATTEMPT_NONE, query, query_len, &response, &response_len) == 0) {
             maybe_hydrate_stage1_cache(client, server, stage1_cache);
             upstream_server_record_success(server);
@@ -1061,11 +1094,16 @@ static int resolve_server_with_fallback(
         return -1;
     }
 
-    LOG_STAGE_EVENT(server, 2, "stage2", "enter", "stage1_failed", NULL, timeout_ms);
+    if (!skip_local_route) {
+        LOG_STAGE_EVENT(server, 2, "stage2", "enter", "stage1_failed", NULL, timeout_ms);
+    }
     client_counter_inc(&client->stage_metrics.stage2_attempts);
     const char *stage2_reason = NULL;
     if (upstream_bootstrap_try_stage2(client, server, timeout_ms, &stage2_reason) == 0) {
         client_counter_inc(&client->stage_metrics.stage2_successes);
+        if (stage1_attempted) {
+            suppress_local_route(server);
+        }
         timeout_ms = effective_attempt_timeout_ms(deadline_ms, client->config.timeout_ms);
         if (consume_retry_budget(retry_budget, server, "stage2") == 0 &&
             timeout_ms > 0 &&
