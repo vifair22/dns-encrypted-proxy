@@ -210,7 +210,7 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...) {
         g_curl_http_version_setopt_calls++;
     } else if (option == CURLOPT_TIMEOUT_MS) {
         g_curl_timeout_ms_setopt_value = va_arg(ap, long);
-#if CURL_AT_LEAST_VERSION(7, 87, 0)
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075700
     } else if (option == CURLOPT_QUICK_EXIT) {
         g_curl_quick_exit_value = va_arg(ap, long);
 #endif
@@ -998,7 +998,7 @@ static void test_doh_transfers_do_not_wait_for_the_resolver_thread(void **state)
         upstream_doh_resolve(client, &server, 1000, UPSTREAM_ATTEMPT_NONE, query, sizeof(query), &resp, &resp_len),
         0);
     free(resp);
-#if CURL_AT_LEAST_VERSION(7, 87, 0)
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075700
     assert_int_equal(g_curl_quick_exit_value, 1);
 #endif
 
