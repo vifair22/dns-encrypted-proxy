@@ -30,6 +30,8 @@ static int g_last_attempt_flags = 0;
 /* Every transport call in order, so a test can see which route each took. */
 static int g_resolve_flags[8];
 static int g_resolve_calls = 0;
+/* Extra time a transport call takes beyond what it was given. */
+static uint64_t g_overrun_ms = 0;
 /* Makes the stubbed stage1 attempt advance the fake clock by the timeout it
  * was handed, i.e. an upstream that answers nothing until the slice ends.
  * Honoured by every transport stub so the test reads the same in each build
@@ -90,6 +92,7 @@ static void reset_stubs(void) {
     g_consume_budget = 0;
     g_last_attempt_flags = 0;
     g_resolve_calls = 0;
+    g_overrun_ms = 0;
     memset(g_resolve_flags, 0, sizeof(g_resolve_flags));
     g_dot_resolve_rc = -1;
     g_doq_resolve_rc = -1;
@@ -182,6 +185,7 @@ int upstream_doh_resolve(
         g_resolve_flags[g_resolve_calls] = attempt_flags;
     }
     g_resolve_calls++;
+    g_now_ms += g_overrun_ms;
     if (g_consume_budget && timeout_ms > 0) {
         g_now_ms += (uint64_t)timeout_ms;
     }
@@ -256,6 +260,7 @@ int upstream_dot_resolve(
         g_resolve_flags[g_resolve_calls] = attempt_flags;
     }
     g_resolve_calls++;
+    g_now_ms += g_overrun_ms;
     if (g_consume_budget && timeout_ms > 0) {
         g_now_ms += (uint64_t)timeout_ms;
     }
@@ -313,6 +318,7 @@ int upstream_doq_resolve(
         g_resolve_flags[g_resolve_calls] = attempt_flags;
     }
     g_resolve_calls++;
+    g_now_ms += g_overrun_ms;
     if (g_consume_budget && timeout_ms > 0) {
         g_now_ms += (uint64_t)timeout_ms;
     }
@@ -987,6 +993,55 @@ static void test_failed_local_route_is_suppressed_until_expiry(void **state) {
     upstream_client_destroy(&client);
 }
 
+/* The 0.2.8 lab failure: libcurl held each stage1 attempt for seconds past
+ * its timeout, so stage2 was skipped for budget every time even though the
+ * bootstrap address was already known, and suppression never started. A
+ * known address is enough to send the next query straight to it. */
+static void test_stage1_overrun_with_known_address_suppresses_local_route(void **state) {
+    (void)state;
+    reset_stubs();
+
+    g_doh_resolve_rc = -1;
+    g_dot_resolve_rc = -1;
+    g_doq_resolve_rc = -1;
+    g_doh_failure_class = UPSTREAM_FAILURE_CLASS_TIMEOUT;
+    g_overrun_ms = 5000;
+    g_now_ms = 1000;
+
+    upstream_config_t cfg = {
+        .timeout_ms = 1000,
+        .pool_size = 1,
+        .max_failures_before_unhealthy = 10,
+        .unhealthy_backoff_ms = 1000,
+        .iterative_bootstrap_enabled = 0,
+    };
+    const char *urls[] = {PRIMARY_TEST_URL};
+    upstream_client_t client;
+    assert_int_equal(upstream_client_init(&client, urls, 1, &cfg), 0);
+    upstream_server_t *server = &client.servers[0];
+
+    uint8_t q[] = {0x12, 0x34};
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+
+    /* No address known yet: nothing to switch to. */
+    assert_int_equal(resolve_any_server(&client, q, sizeof(q), &out, &out_len), -1);
+    free(out);
+    out = NULL;
+    assert_int_equal(g_stage2_calls, 0);
+    assert_int_equal(server->stage.local_route_suppressed_until_ms, 0);
+
+    /* Address known: the overrun benches the local route. */
+    server->stage.has_bootstrap_v4 = 1;
+    server->stage.bootstrap_addr_v4_be = 0x0A000202u;
+    uint64_t before = g_now_ms;
+    assert_int_equal(resolve_any_server(&client, q, sizeof(q), &out, &out_len), -1);
+    free(out);
+    assert_true(server->stage.local_route_suppressed_until_ms > before);
+
+    upstream_client_destroy(&client);
+}
+
 /* Without a bootstrap address there is nothing better to use, so a failing
  * system resolver stays in play. */
 static void test_local_route_kept_when_stage2_finds_nothing(void **state) {
@@ -1260,6 +1315,7 @@ int main(void) {
         cmocka_unit_test(test_stage2_survives_a_stage1_that_spends_its_budget),
         cmocka_unit_test(test_failed_local_route_is_suppressed_until_expiry),
         cmocka_unit_test(test_local_route_kept_when_stage2_finds_nothing),
+        cmocka_unit_test(test_stage1_overrun_with_known_address_suppresses_local_route),
         cmocka_unit_test(test_upstream_guard_and_limit_edges),
         cmocka_unit_test(test_record_failure_slow_response_not_health_attributed),
         cmocka_unit_test(test_health_transitions_are_reported),

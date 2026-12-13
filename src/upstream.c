@@ -1089,6 +1089,12 @@ static int resolve_server_with_fallback(
         LOG_STAGE_EVENT(server, 2, "stage2", "skipped", "budget_exhausted", "insufficient_remaining_budget", 0);
         server->stage.last_failure_class = UPSTREAM_FAILURE_CLASS_TIMEOUT;
         if (stage1_attempted) {
+            /* Stage1 overran and left nothing for stage2. If an address is
+             * already known, the next query should start there rather than
+             * repeat the stage1 that ate this one. */
+            if (server->stage.has_bootstrap_v4) {
+                suppress_local_route(server);
+            }
             upstream_server_record_failure(server, &client->config);
         }
         return -1;

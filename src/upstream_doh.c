@@ -692,6 +692,15 @@ static int doh_post_with_handle(
 
     curl_easy_reset(curl);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+#if CURL_AT_LEAST_VERSION(7, 87, 0)
+    /* Without this, libcurl waits for its resolver thread when a transfer
+     * ends (8.14 in curl_easy_perform, newer releases in cleanup), however
+     * short CURLOPT_TIMEOUT_MS is. When the system resolver forwards back to
+     * this proxy that wait is the resolver's whole retry schedule, so every
+     * query overran its budget and the bootstrap stages never ran. The
+     * abandoned lookup finishes on its own thread. */
+    curl_easy_setopt(curl, CURLOPT_QUICK_EXIT, 1L);
+#endif
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, DOH_TCP_KEEPIDLE_S);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, DOH_TCP_KEEPINTVL_S);
