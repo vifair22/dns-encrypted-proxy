@@ -75,6 +75,7 @@ static int g_realloc_calls = 0;
 static int g_curl_http_version_setopt_calls = 0;
 static long g_curl_http_version_setopt_value = 0;
 static long g_curl_timeout_ms_setopt_value = 0;
+static long g_curl_quick_exit_value = 0;
 static char g_curl_resolve_entry[256];
 
 typedef struct {
@@ -117,6 +118,7 @@ static void reset_stubs(void) {
     g_curl_http_version_setopt_calls = 0;
     g_curl_http_version_setopt_value = 0;
     g_curl_timeout_ms_setopt_value = 0;
+    g_curl_quick_exit_value = 0;
     g_curl_resolve_entry[0] = '\0';
     memset(g_slots, 0, sizeof(g_slots));
 }
@@ -191,6 +193,7 @@ void curl_easy_reset(CURL *curl) {
     (void)curl;
     g_curl_resolve_entry[0] = '\0';
     g_curl_timeout_ms_setopt_value = 0;
+    g_curl_quick_exit_value = 0;
 }
 
 CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...) {
@@ -207,6 +210,10 @@ CURLcode curl_easy_setopt(CURL *curl, CURLoption option, ...) {
         g_curl_http_version_setopt_calls++;
     } else if (option == CURLOPT_TIMEOUT_MS) {
         g_curl_timeout_ms_setopt_value = va_arg(ap, long);
+#if CURL_AT_LEAST_VERSION(7, 87, 0)
+    } else if (option == CURLOPT_QUICK_EXIT) {
+        g_curl_quick_exit_value = va_arg(ap, long);
+#endif
     } else if (option == CURLOPT_RESOLVE) {
         struct curl_slist *entries = va_arg(ap, struct curl_slist *);
         if (entries != NULL && entries->data != NULL) {
@@ -960,6 +967,44 @@ static void test_doh_pool_wait_timeout_is_not_server_evidence(void **state) {
     upstream_doh_client_destroy(client);
 }
 
+/* libcurl 8.14 held curl_easy_perform until its resolver thread returned,
+ * whatever the transfer timeout said: with the system resolver forwarding
+ * back to this proxy every attempt overran its budget by seconds. Every
+ * transfer must tell libcurl not to wait for that thread. */
+static void test_doh_transfers_do_not_wait_for_the_resolver_thread(void **state) {
+    (void)state;
+    reset_stubs();
+
+    upstream_config_t config = {
+        .timeout_ms = 1000,
+        .pool_size = 1,
+        .max_failures_before_unhealthy = 2,
+        .unhealthy_backoff_ms = 1000,
+    };
+    upstream_doh_client_t *client = NULL;
+    assert_int_equal(upstream_doh_client_init(&client, &config), PROXY_OK);
+
+    upstream_server_t server = make_resolve_server();
+    uint8_t query[2] = {0x12, 0x34};
+    const uint8_t body[] = {0x12, 0x34, 0x81, 0x80};
+    g_emit_body = 1;
+    g_body_ptr = body;
+    g_body_len = sizeof(body);
+    g_curl_perform_rc = CURLE_OK;
+
+    uint8_t *resp = NULL;
+    size_t resp_len = 0;
+    assert_int_equal(
+        upstream_doh_resolve(client, &server, 1000, UPSTREAM_ATTEMPT_NONE, query, sizeof(query), &resp, &resp_len),
+        0);
+    free(resp);
+#if CURL_AT_LEAST_VERSION(7, 87, 0)
+    assert_int_equal(g_curl_quick_exit_value, 1);
+#endif
+
+    upstream_doh_client_destroy(client);
+}
+
 /* After a bootstrap lookup the retry must dial the address that lookup
  * produced. Both the live libc route and the stage1 cache come from the
  * resolver that just failed, so neither may be tried first. */
@@ -1517,6 +1562,7 @@ int main(void) {
         cmocka_unit_test(test_doh_ladder_collapses_without_http3),
         cmocka_unit_test(test_doh_pool_wait_timeout_is_not_server_evidence),
         cmocka_unit_test(test_doh_skip_local_route_starts_at_bootstrap),
+        cmocka_unit_test(test_doh_transfers_do_not_wait_for_the_resolver_thread),
         cmocka_unit_test(test_doh_unconnected_timeout_is_not_a_slow_response),
         cmocka_unit_test(test_doh_route_failure_does_not_pin_the_protocol),
         cmocka_unit_test(test_next_attempt_timeout_floor),
