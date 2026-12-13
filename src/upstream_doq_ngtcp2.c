@@ -2,6 +2,7 @@
 
 #include "upstream.h"
 #include "upstream_doq_ngtcp2.h"
+#include "bounded_lookup.h"
 #include "logger.h"
 
 #include <ngtcp2/ngtcp2.h>
@@ -959,7 +960,13 @@ int upstream_doq_ngtcp2_resolve(
 
     struct addrinfo *res = NULL;
     if (result != 0 && !skip_local_route) {
-        if (test_force_getaddrinfo_fail() || getaddrinfo(server->host, port_text, &hints, &res) != 0 || res == NULL) {
+        uint64_t lookup_now = now_ns();
+        int lookup_budget_ms = lookup_now >= overall_deadline
+                                   ? 0
+                                   : (int)((overall_deadline - lookup_now) / 1000000ULL);
+        if (test_force_getaddrinfo_fail() ||
+            bounded_getaddrinfo(server->host, port_text, &hints, lookup_budget_ms, &res) != BOUNDED_LOOKUP_OK ||
+            res == NULL) {
             /* A failed system lookup is the case the bootstrap address exists
              * for, so fall through to it rather than giving up here. */
             primary_reason = "getaddrinfo_failed";
@@ -1003,7 +1010,7 @@ int upstream_doq_ngtcp2_resolve(
         primary_reason = "quic_exchange_failed";
     }
 
-    if (result != 0) {
+    if (result != 0 && !skip_local_route) {
         LOG_DOQ_ATTEMPT_FAILURE(server, "primary request", primary_reason, 0, 0, total_timeout_ms);
     }
 
@@ -1012,7 +1019,11 @@ int upstream_doq_ngtcp2_resolve(
          * Stage-2 DoQ bootstrap path: retry against explicit IPv4 endpoint
          * within the remaining overall timeout budget for this query.
          */
-        LOGF_WARN("DoQ stage1 local resolver failed, trying stage2 bootstrap IPv4: host=%s", server->host);
+        if (skip_local_route) {
+            LOGF_DEBUG("DoQ using stage2 bootstrap IPv4: host=%s", server->host);
+        } else {
+            LOGF_WARN("DoQ stage1 local resolver failed, trying stage2 bootstrap IPv4: host=%s", server->host);
+        }
         uint64_t now = now_ns();
         if (now < overall_deadline) {
             int remaining_ms = (int)((overall_deadline - now) / 1000000ULL);

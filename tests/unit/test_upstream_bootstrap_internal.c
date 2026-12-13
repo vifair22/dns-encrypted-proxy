@@ -295,13 +295,13 @@ static void test_stage1_prepare_does_not_queue_behind_a_running_lookup(void **st
     server.stage.stage1_cached_addr_v4_be = htonl(0x7F000001u);
     server.stage.stage1_cache_expires_at_ms = 0;
 
-    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server), UPSTREAM_STAGE1_CACHE_HIT);
+    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server, 500), UPSTREAM_STAGE1_CACHE_HIT);
     assert_int_equal(server.stage.has_stage1_cached_v4, 1);
     assert_int_equal((int)server.stage.stage1_cached_addr_v4_be, (int)htonl(0x7F000001u));
 
     /* Nothing known yet: report the miss rather than block. */
     server.stage.has_stage1_cached_v4 = 0;
-    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server), UPSTREAM_STAGE1_CACHE_MISS);
+    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server, 500), UPSTREAM_STAGE1_CACHE_MISS);
     /* The flag belongs to the thread that set it; this caller leaves it be. */
     assert_int_equal(server.stage.stage1_lookup_in_flight, 1);
 
@@ -309,10 +309,44 @@ static void test_stage1_prepare_does_not_queue_behind_a_running_lookup(void **st
      * included, so the next caller is free to retry. */
     server.stage.stage1_lookup_in_flight = 0;
     setenv("DNS_ENCRYPTED_PROXY_TEST_FORCE_GETADDRINFO_FAIL", "1", 1);
-    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server), UPSTREAM_STAGE1_CACHE_MISS);
+    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server, 500), UPSTREAM_STAGE1_CACHE_MISS);
     assert_int_equal(server.stage.stage1_lookup_in_flight, 0);
     assert_int_equal(server.stage.has_stage1_cached_v4, 0);
     unsetenv("DNS_ENCRYPTED_PROXY_TEST_FORCE_GETADDRINFO_FAIL");
+}
+
+/* A system resolver that hangs - the router's own resolver forwarding back
+ * to this proxy - costs prepare its timeout, not the resolver's tens of
+ * seconds, and a known address survives the silence. */
+static void test_stage1_prepare_gives_up_on_a_hung_resolver(void **state) {
+    (void)state;
+    reset_stubs();
+
+    upstream_server_t server;
+    memset(&server, 0, sizeof(server));
+    strncpy(server.host, "localhost", sizeof(server.host) - 1);
+    server.stage.has_stage1_cached_v4 = 1;
+    server.stage.stage1_cached_addr_v4_be = htonl(0x7F000001u);
+
+    setenv("DNS_ENCRYPTED_PROXY_TEST_GETADDRINFO_DELAY_MS", "2000", 1);
+    struct timespec start;
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server, 100), UPSTREAM_STAGE1_CACHE_HIT);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    unsetenv("DNS_ENCRYPTED_PROXY_TEST_GETADDRINFO_DELAY_MS");
+
+    long took_ms = (long)(end.tv_sec - start.tv_sec) * 1000L + (end.tv_nsec - start.tv_nsec) / 1000000L;
+    assert_true(took_ms < 1000);
+    assert_int_equal(server.stage.has_stage1_cached_v4, 1);
+    assert_int_equal((int)server.stage.stage1_cached_addr_v4_be, (int)htonl(0x7F000001u));
+    assert_int_equal(server.stage.stage1_lookup_in_flight, 0);
+
+    /* With nothing known, the same silence is a miss. */
+    server.stage.has_stage1_cached_v4 = 0;
+    setenv("DNS_ENCRYPTED_PROXY_TEST_GETADDRINFO_DELAY_MS", "2000", 1);
+    assert_int_equal(upstream_bootstrap_stage1_prepare(NULL, &server, 50), UPSTREAM_STAGE1_CACHE_MISS);
+    unsetenv("DNS_ENCRYPTED_PROXY_TEST_GETADDRINFO_DELAY_MS");
 }
 
 static void test_stage3_success_failure_and_cooldown(void **state) {
@@ -347,6 +381,7 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_configure_paths),
         cmocka_unit_test(test_stage1_prepare_does_not_queue_behind_a_running_lookup),
+        cmocka_unit_test(test_stage1_prepare_gives_up_on_a_hung_resolver),
         cmocka_unit_test(test_stage2_no_resolvers),
         cmocka_unit_test(test_stage2_success_and_ttl_clamp),
         cmocka_unit_test(test_stage1_hydrate_success),

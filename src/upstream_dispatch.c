@@ -56,7 +56,13 @@ static int allocator_connect_member(upstream_facilitator_t *fac, upstream_member
         timeout_ms = 300;
     }
 
-    upstream_stage1_cache_result_t stage1 = upstream_bootstrap_stage1_prepare(client, server);
+    /* While the query path has the system resolver suppressed for this
+     * host, asking it here would only start another lookup that hangs. */
+    uint64_t suppressed_until = __atomic_load_n(&server->stage.local_route_suppressed_until_ms, __ATOMIC_RELAXED);
+    upstream_stage1_cache_result_t stage1 = UPSTREAM_STAGE1_CACHE_MISS;
+    if (suppressed_until == 0 || now >= suppressed_until) {
+        stage1 = upstream_bootstrap_stage1_prepare(client, server, timeout_ms);
+    }
 
     if (stage1 == UPSTREAM_STAGE1_CACHE_HIT || stage1 == UPSTREAM_STAGE1_CACHE_REFRESHED) {
         if (stage1 == UPSTREAM_STAGE1_CACHE_REFRESHED) {
@@ -84,7 +90,6 @@ static int allocator_connect_member(upstream_facilitator_t *fac, upstream_member
         return 0;
     }
     LOG_ALLOCATOR_STAGE(member, "stage3", "failed", stage3_reason, NULL);
-    (void)now;
     return -1;
 }
 

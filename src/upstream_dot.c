@@ -2,6 +2,7 @@
 
 #include "upstream.h"
 #include "upstream_dot.h"
+#include "bounded_lookup.h"
 #include "dns_message.h"
 #include "logger.h"
 #include "report.h"
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
@@ -155,10 +157,21 @@ static int connect_with_timeout(const char *host, int port, int timeout_ms) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
     
+    /* The lookup shares the connect's budget: a system resolver that hangs
+     * must cost this attempt its timeout, not the resolver's retry schedule. */
+    struct timespec lookup_start;
+    clock_gettime(CLOCK_MONOTONIC, &lookup_start);
     struct addrinfo *res = NULL;
-    if (test_force_getaddrinfo_fail() || getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
+    if (test_force_getaddrinfo_fail() ||
+        bounded_getaddrinfo(host, port_str, &hints, timeout_ms, &res) != BOUNDED_LOOKUP_OK ||
+        res == NULL) {
         return -1;
     }
+    struct timespec lookup_end;
+    clock_gettime(CLOCK_MONOTONIC, &lookup_end);
+    long lookup_ms = (long)(lookup_end.tv_sec - lookup_start.tv_sec) * 1000L +
+                     (lookup_end.tv_nsec - lookup_start.tv_nsec) / 1000000L;
+    timeout_ms = lookup_ms >= timeout_ms ? 1 : timeout_ms - (int)lookup_ms;
     
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) {
@@ -648,9 +661,16 @@ int upstream_dot_resolve(
              * Stage-2 fallback: connect socket to pinned IPv4 only for dial,
              * but keep TLS hostname checks against server->host for security.
              */
-            LOGF_WARN("DoT stage1 local resolver failed, trying stage2 bootstrap IPv4: host=%s", server->host);
-            if (!server->stage.has_bootstrap_v4 ||
-                establish_tls_connection(
+            if (!server->stage.has_bootstrap_v4) {
+                pool_release(client, slot);
+                return -1;
+            }
+            if (skip_local_route) {
+                LOGF_DEBUG("DoT using stage2 bootstrap IPv4: host=%s", server->host);
+            } else {
+                LOGF_WARN("DoT stage1 local resolver failed, trying stage2 bootstrap IPv4: host=%s", server->host);
+            }
+            if (establish_tls_connection(
                     client,
                     conn,
                     server->host,
@@ -662,15 +682,13 @@ int upstream_dot_resolve(
                     == 0) {
                 stage2_used = 1;
             } else {
-                if (server->stage.has_bootstrap_v4) {
-                    LOG_DOT_ATTEMPT_FAILURE(
-                        server,
-                        "stage2 bootstrap IPv4",
-                        attempt_reason,
-                        1,
-                        server->stage.bootstrap_addr_v4_be,
-                        timeout_ms);
-                }
+                LOG_DOT_ATTEMPT_FAILURE(
+                    server,
+                    "stage2 bootstrap IPv4",
+                    attempt_reason,
+                    1,
+                    server->stage.bootstrap_addr_v4_be,
+                    timeout_ms);
                 pool_release(client, slot);
                 return -1;
             }
