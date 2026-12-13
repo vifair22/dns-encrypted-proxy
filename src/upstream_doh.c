@@ -1039,7 +1039,11 @@ int upstream_doh_resolve(
             use_override_v4 = 1;
             override_addr_v4_be = server->stage.bootstrap_addr_v4_be;
             phase = "stage2 bootstrap IPv4";
-            LOGF_WARN("DoH stage1 local resolver failed, trying stage2 bootstrap IPv4: host=%s", server->host);
+            if (route == first_route && first_route > 0) {
+                LOGF_DEBUG("DoH using stage2 bootstrap IPv4: host=%s", server->host);
+            } else {
+                LOGF_WARN("DoH stage1 local resolver failed, trying stage2 bootstrap IPv4: host=%s", server->host);
+            }
         }
 
         /* Iterate via int so the post-increment past DOH_HTTP_TIER_H1 doesn't

@@ -151,6 +151,10 @@ Each stage transitions are visible via the `dns_encrypted_proxy_upstream_stage_f
 
 **Budget reservation.** Stage 1 runs against a deadline shortened by `UPSTREAM_STAGE_FALLBACK_RESERVE_MS` (600 ms, never more than half of what is left), so a local resolver that hangs cannot spend the budget the later stages need. Without that reserve the stages were unreachable in exactly the situation they exist for: if `getaddrinfo` leads back through the proxy's own downstream, stage 1 stalls until the deadline and stages 2 and 3 log `budget_exhausted` and are skipped. Stage 2's UDP lookup is further capped at `UPSTREAM_STAGE2_QUERY_TIMEOUT_MS` (400 ms) so stage 3 and the retry still have room.
 
+**Bounded system lookups.** `getaddrinfo` takes no timeout, and a system resolver that forwards back to this proxy makes every lookup wait on itself for the resolver's whole retry schedule (about 20 s with systemd-resolved). Every system lookup the proxy makes (the stage-1 cache refresh, and the DoT and DoQ primary connects) runs on a detached helper thread, and the caller stops waiting at its own deadline (`src/bounded_lookup.c`). The stage-1 cache refresh gets half of stage 1's budget. A refresh that times out keeps the last known address rather than forgetting it. An abandoned lookup finishes in the background. At most `BOUNDED_LOOKUP_MAX_OUTSTANDING` (16) run at once; past that, a lookup fails immediately instead of starting another thread.
+
+**System resolver suppression.** When stage 1 fails and stage 2 then has an address for the host, the proxy stops using the system resolver for that host for `UPSTREAM_LOCAL_ROUTE_SUPPRESS_MS` (60 s). During that window queries skip stage 1 and go straight to the bootstrap address with the whole budget, so the resolver loop costs one query rather than every query. The start of a window logs one WARN line, `System resolver failed for upstream, using bootstrap address`. Queries inside the window log only at DEBUG. When the window expires, the next query tries the system resolver again; if it fails the same way, a new window starts. `SIGHUP` (6.4) clears it at once.
+
 **Retry routing.** The attempt that follows a successful stage 2 or stage 3 skips the libc route *and* the stage-1 address cache (`UPSTREAM_ATTEMPT_SKIP_LOCAL_ROUTE`): both derive from the resolver that just failed, so dialing them again would spend the retry proving what the bootstrap already established.
 
 **Member refresh.** A ready member re-checks the address it dials every `MEMBER_REFRESH_INTERVAL_MS`, staggered per slot so a provider's members never come due in the same pass. The check runs *in place*: the member keeps serving its current address and only a failed check unseats it. Dropping to `connecting` first meant that whenever the system resolver was slow, every member went unavailable together and queries died at their own deadline without a single upstream attempt. For the same reason the stage1 lookup runs outside the address-cache lock, and a caller that finds a lookup already in flight uses the last known address instead of queueing behind a blocking `getaddrinfo`.
@@ -381,7 +385,9 @@ libsystemd).
 On a router whose system resolver forwards to this proxy, upstream hostnames
 cannot be resolved through the system resolver at cold start; the stage2
 `bootstrap_resolvers` cover that, so keep them pointed at resolvers reachable
-without this proxy.
+without this proxy. The first query that finds the loop switches that
+upstream to its bootstrap address for 60 s at a time (4.2), so the loop costs
+one query per minute per upstream rather than every query.
 
 What it sends to `$NOTIFY_SOCKET`:
 
@@ -430,8 +436,9 @@ What one `SIGHUP` does:
      finishes or times out on the old path, and its next one dials fresh.
      DoQ opens a QUIC connection per query and has nothing pooled.
    - per-server penalties earned on the old path are cleared: health
-     backoff, transport retry suppression, the stage2 bootstrap cooldown and
-     any DoH HTTP-version pin (re-learned on the new path). With
+     backoff, transport retry suppression, the stage2 bootstrap cooldown,
+     system resolver suppression (4.2) and any DoH HTTP-version pin
+     (re-learned on the new path). With
      `report_socket` set, each upstream gets a `redial` record, followed by
      a `recovered` record if it was unhealthy (6.6).
    - members in cooldown or failed retry immediately; ready members re-verify
@@ -605,6 +612,7 @@ This is the same script CI runs — it builds all 7 DoH/DoT/DoQ combinations and
 | `src/upstream.c` | Upstream client orchestrator, cross-protocol fallback. |
 | `src/upstream_dispatch.c` | Allocator, dispatcher, completion threads; the per-member state machine. |
 | `src/upstream_bootstrap.c` | 3-stage bootstrap. |
+| `src/bounded_lookup.c` / `.h` | `getaddrinfo` with a deadline, on a helper thread. |
 | `src/upstream_doh.c` / `.h` | libcurl-based DoH transport. |
 | `src/upstream_dot.c` / `.h` | OpenSSL-based DoT transport. |
 | `src/upstream_doq.c` / `.h` | DoQ frontend, delegates to `upstream_doq_ngtcp2`. |

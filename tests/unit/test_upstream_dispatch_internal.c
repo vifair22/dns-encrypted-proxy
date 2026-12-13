@@ -85,9 +85,10 @@ int upstream_bootstrap_try_stage2(
 static int g_stage1_prepare_delay_ms = 0;
 static volatile int g_stage1_prepare_running = 0;
 
-upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client_t *client, upstream_server_t *server) {
+upstream_stage1_cache_result_t upstream_bootstrap_stage1_prepare(upstream_client_t *client, upstream_server_t *server, int timeout_ms) {
     (void)client;
     (void)server;
+    (void)timeout_ms;
     int delay_ms = g_stage1_prepare_delay_ms;
     if (delay_ms > 0) {
         g_stage1_prepare_running = 1;
