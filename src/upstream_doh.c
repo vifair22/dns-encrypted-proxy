@@ -692,7 +692,7 @@ static int doh_post_with_handle(
 
     curl_easy_reset(curl);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-#if CURL_AT_LEAST_VERSION(7, 87, 0)
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075700
     /* Without this, libcurl waits for its resolver thread when a transfer
      * ends (8.14 in curl_easy_perform, newer releases in cleanup), however
      * short CURLOPT_TIMEOUT_MS is. When the system resolver forwards back to
